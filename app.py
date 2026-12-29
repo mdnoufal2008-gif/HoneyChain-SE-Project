@@ -1,16 +1,24 @@
+import os
 import streamlit as st
 from datetime import datetime
 from io import BytesIO
 import qrcode
 from fpdf import FPDF
-
 from db_handler import (
     init_db,
     get_connection,
     log_audit,
     record_bottling_lot,
 )
-from ledger_engine import append_block, verify_chain
+from ledger_engine import (
+    append_block,
+    verify_chain,
+    is_blockchain_connected,
+    register_batch_on_chain,
+    add_lab_report_on_chain,
+    package_batch_on_chain,
+    get_batch_on_chain,
+)
 from purity_rules import evaluate_fssai_purity, validate_bottling_operation
 
 st.set_page_config(
@@ -19,6 +27,22 @@ st.set_page_config(
 )
 
 init_db()
+
+
+def get_default_base_url() -> str:
+    """Reads PUBLIC_BASE_URL from environment variables or Streamlit secrets."""
+    env_url = os.getenv("PUBLIC_BASE_URL")
+    if env_url:
+        return env_url.strip()
+    try:
+        if "PUBLIC_BASE_URL" in st.secrets:
+            return str(st.secrets["PUBLIC_BASE_URL"]).strip()
+    except Exception:
+        pass
+    return "http://localhost:8502"
+
+
+DEFAULT_BASE_URL = get_default_base_url()
 
 
 # ==============================================================================
@@ -183,10 +207,10 @@ def render_public_verification_view(target_batch_id: str, base_url: str):
 
         st.markdown(
             f"""
-            - **Beekeeper:** {beekeeper}
-            - **Apiary Region / District:** {region}
-            - **Floral Source:** {floral}
-            - **Harvest Timestamp:** {created_at}
+- **Beekeeper:** {beekeeper}
+- **Apiary Region / District:** {region}
+- **Floral Source:** {floral}
+- **Harvest Timestamp:** {created_at}
             """
         )
 
@@ -279,7 +303,7 @@ if query_batch:
     if st.button("Exit Public Verification & Return to Role Portal"):
         st.query_params.clear()
         st.rerun()
-    render_public_verification_view(query_batch.strip(), "")
+    render_public_verification_view(query_batch.strip(), DEFAULT_BASE_URL)
     st.stop()
 
 
@@ -303,7 +327,7 @@ role = st.sidebar.selectbox(
 
 app_base_url = st.sidebar.text_input(
     "Deployment Base URL (for QR codes)",
-    value="http://localhost:8502",
+    value=DEFAULT_BASE_URL,
     help="Paste your public Streamlit URL here so scanned QR codes open directly on mobile.",
 )
 
@@ -373,6 +397,22 @@ if role == "Beekeeper":
                 log_audit("Beekeeper", "Registered Harvest", batch_id, "NONE -> HARVESTED")
 
                 st.success(f"Batch {batch_id} recorded! SHA-256 Hash: {block_hash[:24]}...")
+
+                if is_blockchain_connected():
+                    try:
+                        with st.spinner("Recording batch on Ethereum Sepolia..."):
+                            tx_hash = register_batch_on_chain(
+                                batch_id,
+                                apiary_region,
+                                now,
+                                floral_source,
+                                int(weight_kg),
+                            )
+                        st.success(
+                            f"Recorded on Sepolia! [View Transaction on Etherscan](https://sepolia.etherscan.io/tx/{tx_hash})"
+                        )
+                    except Exception as chain_err:
+                        st.warning(f"Saved locally, but Sepolia write failed: {chain_err}")
             except Exception as e:
                 if conn:
                     conn.rollback()
@@ -492,6 +532,22 @@ elif role == "Quality Lab Inspector":
                         st.error(f"Batch {selected_batch} QUARANTINED! Blocked from bottling.")
                         for r in reasons:
                             st.write(f"- {r}")
+
+                    if is_blockchain_connected():
+                        try:
+                            with st.spinner("Recording Lab report on Ethereum Sepolia..."):
+                                tx_hash = add_lab_report_on_chain(
+                                    selected_batch,
+                                    "FSSAI_LAB_REPORT",
+                                    f"{moisture}%",
+                                    f"Red:{reducing_sugars}% Suc:{sucrose}%",
+                                    status == "APPROVED",
+                                )
+                            st.success(
+                                f"Lab Report recorded on Sepolia! [View Transaction on Etherscan](https://sepolia.etherscan.io/tx/{tx_hash})"
+                            )
+                        except Exception as chain_err:
+                            st.warning(f"Saved locally, but Sepolia write failed: {chain_err}")
                 except Exception as e:
                     if conn:
                         conn.rollback()
@@ -588,6 +644,16 @@ elif role == "Packaging Manager":
                             f"{sel_state} -> BOTTLED (Rem: {new_rem} kg)",
                         )
                         st.success(f"{msg} | SHA-256 Block: {block_hash[:24]}...")
+
+                        if is_blockchain_connected():
+                            try:
+                                with st.spinner("Updating package status on Ethereum Sepolia..."):
+                                    tx_hash = package_batch_on_chain(sel_batch_id)
+                                st.success(
+                                    f"Packaged on Sepolia! [View Transaction on Etherscan](https://sepolia.etherscan.io/tx/{tx_hash})"
+                                )
+                            except Exception as chain_err:
+                                st.warning(f"Saved locally, but Sepolia write failed: {chain_err}")
 
                         verify_url = f"{app_base_url.rstrip('/')}/?verify_batch={sel_batch_id}"
                         qr_png = generate_qr_png(verify_url)
