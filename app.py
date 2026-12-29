@@ -23,8 +23,13 @@ from purity_rules import evaluate_fssai_purity, validate_bottling_operation
 
 st.set_page_config(
     page_title="HoneyChain — Provenance & Purity Ledger",
+    page_icon="logo.png",
     layout="wide",
 )
+
+# Display HoneyChain logo in top-left corner & sidebar
+if os.path.exists("logo.png"):
+    st.logo("logo.png", size="large")
 
 init_db()
 
